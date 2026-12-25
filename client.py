@@ -1,11 +1,11 @@
-"""
-کلاینت چت ChatApp (رابط گرافیکی Tkinter)
+"""ChatApp GUI client (Tkinter).
 
-ویژگی‌ها:
-- پروتکل خط‌محور JSON مشترک با سرور (protocol.py)
-- ایمنی Thread: تمام به‌روزرسانی‌های UI از طریق root.after انجام می‌شود
-- صفحه ورود -> صفحه چت، لیست کاربران آنلاین، پیام خصوصی با /pm
-- مدیریت خطای اتصال، قطع تمیز، Enter برای ارسال
+Features:
+- Line-based JSON protocol shared with the server (protocol.py)
+- Thread safety: every UI update goes through root.after / a queue,
+  never directly from the reader thread
+- Login screen -> chat screen, live online-user list, /pm support
+- Connection error handling, clean disconnect, Enter to send
 """
 
 import queue
@@ -14,264 +14,95 @@ import sys
 import threading
 import time
 import tkinter as tk
+from tkinter import font as tkfont
 from tkinter import messagebox, scrolledtext
 
-from protocol import LineReader, MAX_MESSAGE_CHARS, encode, sanitize_username
+import protocol
+from protocol import LineReader, encode
 
-HOST = "127.0.0.1"
-PORT = 5500
+BG_DARK = "#1e1e2e"
+BG_PANEL = "#181825"
+FG_MAIN = "#cdd6f4"
+FG_DIM = "#a6adc8"
+ACCENT = "#89b4fa"
+GREEN = "#a6e3a1"
+PINK = "#f5c2e7"
+RED = "#f38ba8"
+YELLOW = "#f9e2af"
 
-BG_DARK = "#1e3d59"
-BG_LIGHT = "#f4f7f2"
-ACCENT = "#41b3a3"
-SEND_COLOR = "#f8961e"
-FONT = ("Segoe UI", 11)
 
+class ChatClient:
+    """Network layer: owns the socket and a background reader thread."""
 
-class ChatApplication:
-    def __init__(self, root: tk.Tk, host: str, port: int):
-        self.root = root
-        self.host = host
-        self.port = port
-        self.sock: socket.socket | None = None
-        self.username: str | None = None
-        self.connected = False
-        self._ui_queue: "queue.Queue[dict]" = queue.Queue()
+    def __init__(self, host, port, username, on_event, on_closed):
+        self.host, self.port, self.username = host, port, username
+        self.on_event = on_event      # called in the UI thread via root.after
+        self.on_closed = on_closed
+        self.sock = None
+        self.reader = None
+        self._thread = None
+        self._closed = False
 
-        root.title("ChatApp")
-        root.configure(bg=BG_DARK)
-        root.geometry("640x520")
-        root.minsize(520, 420)
-        root.protocol("WM_DELETE_WINDOW", self.on_close)
+    def start(self):
+        self.sock = protocol.connect(self.host, self.port)
+        self.reader = LineReader(self.sock)
+        self.sock.sendall(encode({"type": "join", "username": self.username}))
+        self._thread = threading.Thread(target=self._recv_loop, daemon=True)
+        self._thread.start()
 
-        self._build_login_frame()
-        self._drain_ui_queue()
-
-    # ================= رابط کاربری =================
-    def _build_login_frame(self):
-        frame = tk.Frame(self.root, bg=BG_DARK)
-        frame.place(relx=0.5, rely=0.5, anchor="center")
-
-        tk.Label(frame, text="💬 ChatApp", bg=BG_DARK, fg="white",
-                 font=("Segoe UI", 22, "bold")).grid(row=0, column=0,
-                                                     columnspan=2, pady=(0, 20))
-        tk.Label(frame, text=f"سرور: {self.host}:{self.port}", bg=BG_DARK,
-                 fg="#9fb3c8", font=("Segoe UI", 9)).grid(row=1, column=0,
-                                                           columnspan=2, pady=(0, 15))
-        tk.Label(frame, text="نام کاربری:", bg=BG_DARK, fg="white",
-                 font=FONT).grid(row=2, column=0, padx=8, pady=6, sticky="e")
-        self.username_entry = tk.Entry(frame, width=24, font=FONT)
-        self.username_entry.grid(row=2, column=1, padx=8, pady=6)
-        self.username_entry.focus_set()
-        self.username_entry.bind("<Return>", lambda _e: self.connect())
-
-        tk.Button(frame, text="ورود به چت", command=self.connect,
-                  bg=ACCENT, fg="white", activebackground="#35998b",
-                  font=("Segoe UI", 11, "bold"), relief="flat",
-                  padx=16, pady=4).grid(row=3, column=0, columnspan=2,
-                                        pady=(14, 0))
-        self.login_frame = frame
-
-    def _build_chat_frame(self):
-        for w in self.root.winfo_children():
-            w.destroy()
-
-        body = tk.Frame(self.root, bg=BG_LIGHT)
-        body.pack(fill="both", expand=True, padx=8, pady=8)
-
-        # --- ناحیه گفتگو (چپ) ---
-        left = tk.Frame(body, bg=BG_LIGHT)
-        left.pack(side="left", fill="both", expand=True)
-
-        self.chat_box = scrolledtext.ScrolledText(
-            left, wrap="word", bg="white", font=FONT, relief="flat",
-            state="disabled", padx=8, pady=8)
-        self.chat_box.pack(fill="both", expand=True)
-
-        # برچسب‌های رنگی
-        self.chat_box.tag_config("me", foreground="#0b7285", font=(FONT[0], FONT[1], "bold"))
-        self.chat_box.tag_config("other", foreground="#2b8a3e", font=(FONT[0], FONT[1], "bold"))
-        self.chat_box.tag_config("system", foreground="#868e96", font=(FONT[0], FONT[1], "italic"))
-        self.chat_box.tag_config("pm", foreground="#b0520a")
-        self.chat_box.tag_config("time", foreground="#adb5bd", font=("Segoe UI", 8))
-        self.chat_box.tag_config("body", foreground="#212529")
-
-        # --- نوار کناری کاربران (راست) ---
-        right = tk.Frame(body, bg=BG_DARK, width=150)
-        right.pack(side="right", fill="y", padx=(8, 0))
-        right.pack_propagate(False)
-
-        tk.Label(right, text="آنلاین", bg=BG_DARK, fg="white",
-                 font=("Segoe UI", 11, "bold")).pack(pady=(10, 4))
-        self.users_list = tk.Listbox(right, bg="#16324a", fg="#d8e2ec",
-                                     relief="flat", font=FONT, highlightthickness=0,
-                                     activestyle="none", exportselection=False)
-        self.users_list.pack(fill="both", expand=True, padx=8, pady=4)
-
-        tk.Button(right, text="پیام خصوصی", command=self.pm_selected,
-                  bg=ACCENT, fg="white", relief="flat", font=FONT,
-                  pady=3).pack(fill="x", padx=8, pady=4)
-        tk.Button(right, text="خروج", command=self.on_close,
-                  bg="#c92a2a", fg="white", relief="flat", font=FONT,
-                  pady=3).pack(fill="x", padx=8, pady=(0, 10))
-
-        # --- ناحیه ارسال پیام (پایین) ---
-        bottom = tk.Frame(self.root, bg=BG_DARK)
-        bottom.pack(fill="x", padx=8, pady=(0, 8))
-
-        self.entry_field = tk.Entry(bottom, font=FONT, bg="white", relief="flat")
-        self.entry_field.pack(side="left", fill="x", expand=True, ipady=6, padx=(0, 8))
-        self.entry_field.bind("<Return>", lambda _e: self.send_message())
-        self.entry_field.focus_set()
-
-        tk.Button(bottom, text="ارسال ➤", command=self.send_message,
-                  bg=SEND_COLOR, fg="white", relief="flat",
-                  font=("Segoe UI", 11, "bold"), padx=18,
-                  pady=3).pack(side="right")
-
-        hint = tk.Label(self.root, text="راهنما:  /pm <کاربر> <متن>  برای پیام خصوصی  •  Enter برای ارسال",
-                        bg=BG_DARK, fg="#9fb3c8", font=("Segoe UI", 9))
-        hint.pack(fill="x", padx=10, pady=(0, 6))
-
-    # ================= ارتباط شبکه =================
-    def connect(self):
-        name = sanitize_username(self.username_entry.get())
-        if not name:
-            messagebox.showwarning("ChatApp", "نام کاربری معتبر وارد کنید (۱ تا ۲۴ نویسه).")
-            return
-
+    def _recv_loop(self):
         try:
-            self.sock = socket.create_connection((self.host, self.port), timeout=5)
-            self.sock.sendall(encode({"type": "join", "username": name}))
-        except OSError as exc:
-            messagebox.showerror("ChatApp", f"اتصال به سرور برقرار نشد:\n{exc}")
-            if self.sock:
-                self.sock.close()
-                self.sock = None
-            return
-
-        self.username = name
-        self.connected = True
-        threading.Thread(target=self._receive_loop, daemon=True,
-                         name="chat-receive").start()
-
-    def send_message(self):
-        if not self.connected or not self.sock:
-            return
-        raw = self.entry_field.get().strip()
-        if not raw:
-            return
-        self.entry_field.delete(0, "end")
-
-        if raw.startswith("/pm "):
-            rest = raw[4:].split(maxsplit=1)
-            if len(rest) != 2 or not rest[1].strip():
-                self._append_system("⚠️ قالب: /pm <نام‌کاربری> <متن>")
-                return
-            target, text = rest[0], rest[1][:MAX_MESSAGE_CHARS]
-            packet = {"type": "pm", "to": target, "text": text}
-        else:
-            packet = {"type": "msg", "text": raw[:MAX_MESSAGE_CHARS]}
-
-        try:
-            self.sock.sendall(encode(packet))
+            while not self._closed:
+                msg = self.reader.read_json()
+                if msg is None:
+                    break
+                if msg:
+                    self.on_event(msg)
         except OSError:
-            self._on_disconnect("ارسال پیام ناموفق بود (اتصال قطع است).")
-
-    def pm_selected(self):
-        sel = self.users_list.curselection()
-        if not sel:
-            self._append_system("ابتدا یک کاربر را از لیست انتخاب کنید.")
-            return
-        target = self.users_list.get(sel[0])
-        self.entry_field.delete(0, "end")
-        self.entry_field.insert(0, f"/pm {target} ")
-        self.entry_field.icursor("end")
-        self.entry_field.focus_set()
-
-    def _receive_loop(self):
-        reader = LineReader(self.sock)
-        while True:
-            data = reader.read_json()
-            if data is None:
-                break
-            if data:
-                self._ui_queue.put(data)
-        self._ui_queue.put({"type": "_closed"})
-
-    # ================= پل Thread → UI =================
-    def _drain_ui_queue(self):
-        try:
-            while True:
-                self._handle_packet(self._ui_queue.get_nowait())
-        except queue.Empty:
             pass
         finally:
-            self.root.after(80, self._drain_ui_queue)   # حلقه امن Tkinter
+            self.close()
+            self.on_closed()
 
-    def _handle_packet(self, data: dict):
-        mtype = data.get("type")
-
-        if mtype == "welcome":
-            self._build_chat_frame()
-            self._append_system(f"✅ به ChatApp خوش آمدید، {data.get('you')}!")
-            self._set_users(data.get("users", []))
-
-        elif mtype == "chat":
-            sender = data.get("from", "?")
-            text = data.get("text", "")
-            ts = data.get("ts")
-            stamp = time.strftime("%H:%M", time.localtime(ts)) if ts else ""
-            tag_me = "me" if sender == self.username else "other"
-            prefix = f"{data.get('note', '')} " if data.get("note") else ""
-            self._insert(sender + ": ", tag_me)
-            self._insert(prefix + text, "pm" if data.get("pm") else "body")
-            self._insert(f"  {stamp}\n", "time")
-
-        elif mtype == "system":
-            self._append_system(data.get("text", ""))
-
-        elif mtype == "users":
-            self._set_users(data.get("users", []))
-
-        elif mtype == "error":
-            messagebox.showerror("ChatApp", data.get("text", "خطای ناشناخته"))
-            self._cleanup_socket()
-            self._exit_to_login()
-
-        elif mtype == "_closed":
-            if self.connected:
-                self._on_disconnect("ارتباط با سرور قطع شد.")
-
-    # ---------- کمک‌UI ----------
-    def _insert(self, text: str, tag: str = None):
-        self.chat_box.configure(state="normal")
-        self.chat_box.insert("end", text, tag)
-        self.chat_box.configure(state="disabled")
-        self.chat_box.see("end")
-
-    def _append_system(self, text: str):
-        if hasattr(self, "chat_box"):
-            self._insert(f"{text}\n", "system")
-
-    def _set_users(self, users: list):
-        if not hasattr(self, "users_list"):
+    def send_text(self, text):
+        text = text.strip()[:protocol.MAX_MESSAGE_CHARS]
+        if not text:
             return
-        self.users_list.delete(0, "end")
-        for u in users:
-            suffix = " (شما)" if u == self.username else ""
-            self.users_list.insert("end", f"🟢 {u}{suffix}")
+        if text.startswith("/pm "):
+            rest = text[4:].strip()
+            parts = rest.split(maxsplit=1)
+            if len(parts) == 2:
+                self._raw({"type": "pm", "to": parts[0], "text": parts[1]})
+            else:
+                self.on_event({"type": "error",
+                               "reason": "usage: /pm <user> <message>"})
+        elif text == "/me":
+            self._raw({"type": "msg", "text": f"* {self.username}"})
+        elif text == "/list":
+            self.on_event({"type": "synclist",
+                           "online": self.online_cache})
+        elif text == "/quit":
+            self.leave()
+        else:
+            self._raw({"type": "msg", "text": text})
 
-    # ---------- قطع و خروج ----------
-    def _on_disconnect(self, reason: str):
-        was_connected = self.connected
-        self._cleanup_socket()
-        if was_connected and hasattr(self, "chat_box"):
-            self._append_system(f"❌ {reason}")
-        self._exit_to_login()
+    online_cache = []
 
-    def _cleanup_socket(self):
-        self.connected = False
+    def _raw(self, obj):
+        if self._closed:
+            return
+        try:
+            self.sock.sendall(encode(obj))
+        except OSError:
+            self.close()
+            self.on_closed()
+
+    def leave(self):
+        self._raw({"type": "leave"})
+        self.close()
+
+    def close(self):
+        self._closed = True
         if self.sock:
             try:
                 self.sock.shutdown(socket.SHUT_RDWR)
@@ -279,31 +110,309 @@ class ChatApplication:
                 pass
             try:
                 self.sock.close()
-            finally:
-                self.sock = None
-
-    def _exit_to_login(self):
-        for w in self.root.winfo_children():
-            w.destroy()
-        self._build_login_frame()
-
-    def on_close(self):
-        if self.sock:
-            try:
-                self.sock.close()      # سرور خروج بقیه را اعلام می‌کند
             except OSError:
                 pass
-        self.connected = False
-        self.root.destroy()
+
+
+class App(tk.Tk):
+    def __init__(self):
+        super().__init__()
+        self.title("ChatApp")
+        self.configure(bg=BG_DARK)
+        self.geometry("760x540")
+        self.minsize(560, 400)
+
+        self.base_font = tkfont.Font(family="Segoe UI", size=11)
+        self.bold_font = tkfont.Font(family="Segoe UI", size=11, weight="bold")
+        self.small_font = tkfont.Font(family="Segoe UI", size=9)
+
+        self.client = None
+        self.events = queue.Queue()   # network thread -> UI thread
+        self._build_login()
+        self.after(50, self._poll_events)
+
+    # ---------------- event pump (UI-thread safe) ----------------
+
+    def _poll_events(self):
+        try:
+            while True:
+                payload = self.events.get_nowait()
+                kind, data = payload
+                if kind == "event":
+                    self._handle_server_event(data)
+                elif kind == "closed":
+                    self._on_disconnected()
+        except queue.Empty:
+            pass
+        self.after(50, self._poll_events)
+
+    def _post(self, kind, data=None):
+        self.events.put((kind, data))
+
+    # ---------------- login screen ----------------
+
+    def _build_login(self):
+        for w in list(self.winfo_children()):
+            w.destroy()
+        frame = tk.Frame(self, bg=BG_DARK)
+        frame.place(relx=0.5, rely=0.5, anchor="center")
+
+        tk.Label(frame, text="ChatApp", bg=BG_DARK, fg=ACCENT,
+                 font=tkfont.Font(family="Segoe UI", size=26,
+                                  weight="bold")).pack(pady=(0, 20))
+
+        row_host = tk.Frame(frame, bg=BG_DARK)
+        row_host.pack(fill="x", pady=4)
+        tk.Label(row_host, text="Server:", bg=BG_DARK, fg=FG_DIM, width=10,
+                 anchor="e").pack(side="left")
+        self.host_var = tk.StringVar(value=protocol.DEFAULT_HOST)
+        tk.Entry(row_host, textvariable=self.host_var, width=16,
+                 bg=BG_PANEL, fg=FG_MAIN, insertbackground=FG_MAIN,
+                 relief="flat", font=self.base_font).pack(side="left", padx=6)
+        tk.Label(row_host, text="Port:", bg=BG_DARK, fg=FG_DIM).pack(side="left")
+        self.port_var = tk.StringVar(value=str(protocol.DEFAULT_PORT))
+        tk.Entry(row_host, textvariable=self.port_var, width=7,
+                 bg=BG_PANEL, fg=FG_MAIN, insertbackground=FG_MAIN,
+                 relief="flat", font=self.base_font).pack(side="left", padx=6)
+
+        row_user = tk.Frame(frame, bg=BG_DARK)
+        row_user.pack(fill="x", pady=4)
+        tk.Label(row_user, text="Username:", bg=BG_DARK, fg=FG_DIM, width=10,
+                 anchor="e").pack(side="left")
+        self.user_var = tk.StringVar()
+        self.user_entry = tk.Entry(row_user, textvariable=self.user_var,
+                                   bg=BG_PANEL, fg=FG_MAIN,
+                                   insertbackground=FG_MAIN, relief="flat",
+                                   font=self.base_font)
+        self.user_entry.pack(side="left", fill="x", expand=True, padx=6)
+        self.user_entry.focus_set()
+
+        self.login_btn = tk.Button(frame, text="Join chat", command=self.connect,
+                                   bg=ACCENT, fg="#11111b", width=14,
+                                   activebackground=GREEN, relief="flat",
+                                   font=self.bold_font)
+        self.login_btn.pack(pady=(18, 0))
+        self.status_lbl = tk.Label(frame, text="", bg=BG_DARK, fg=YELLOW,
+                                   font=self.small_font)
+        self.status_lbl.pack(pady=(8, 0))
+
+        self.user_entry.bind("<Return>", lambda e: self.connect())
+        self.bind_class("Entry", "<Return>", lambda e: self.connect())
+
+    # ---------------- connect / chat screen ----------------
+
+    def connect(self):
+        username = self.user_var.get().strip()
+        if not protocol.valid_username(username):
+            self.status_lbl.config(
+                fg=RED,
+                text="Invalid username: 2-24 letters/digits/unicode/_-.")
+            return
+        try:
+            port = int(self.port_var.get())
+        except ValueError:
+            self.status_lbl.config(fg=RED, text="Port must be a number")
+            return
+
+        self.login_btn.config(state="disabled")
+        self.status_lbl.config(fg=YELLOW, text="Connecting...")
+        try:
+            self.client = ChatClient(self.host_var.get().strip() or
+                                     protocol.DEFAULT_HOST,
+                                     port, username,
+                                     on_event=lambda m: self._post("event", m),
+                                     on_closed=lambda: self._post("closed"))
+            self.client.start()
+        except OSError as exc:
+            self.client = None
+            self.login_btn.config(state="normal")
+            self.status_lbl.config(fg=RED, text=f"Connection failed: {exc}")
+            return
+
+        self._build_chat(username)
+
+    def _build_chat(self, username):
+        for w in list(self.winfo_children()):
+            w.destroy()
+        self.chat_id = id(self.client)
+
+        header = tk.Frame(self, bg=BG_PANEL)
+        header.pack(fill="x")
+        tk.Label(header, text=f"ChatApp - {username}", bg=BG_PANEL, fg=ACCENT,
+                 font=self.bold_font).pack(side="left", padx=10, pady=6)
+        self.count_lbl = tk.Label(header, text="", bg=BG_PANEL, fg=FG_DIM,
+                                  font=self.small_font)
+        self.count_lbl.pack(side="right", padx=10)
+
+        body = tk.Frame(self, bg=BG_DARK)
+        body.pack(fill="both", expand=True)
+
+        side = tk.Frame(body, bg=BG_PANEL, width=150)
+        side.pack(side="right", fill="y")
+        tk.Label(side, text="Online", bg=BG_PANEL, fg=GREEN,
+                 font=self.bold_font).pack(pady=(8, 4))
+        self.online_list = tk.Listbox(side, bg=BG_PANEL, fg=FG_MAIN,
+                                      selectbackground=ACCENT,
+                                      highlightthickness=0, bd=0,
+                                      font=self.base_font)
+        self.online_list.pack(fill="both", expand=True, padx=6, pady=(0, 6))
+        tk.Button(side, text="Send PM", command=self._pm_selected,
+                  bg=ACCENT, fg="#11111b", relief="flat",
+                  font=self.small_font).pack(pady=(0, 8))
+
+        self.log = scrolledtext.ScrolledText(
+            body, bg=BG_DARK, fg=FG_MAIN, insertbackground=FG_MAIN,
+            state="disabled", wrap="word", font=self.base_font, bd=0)
+        self.log.pack(side="left", fill="both", expand=True, padx=(6, 0))
+        self.log.tag_config("sys", foreground=FG_DIM, font=self.small_font)
+        self.log.tag_config("me", foreground=GREEN, font=self.bold_font)
+        self.log.tag_config("other", foreground=ACCENT, font=self.bold_font)
+        self.log.tag_config("pm_out", foreground=PINK, font=self.bold_font)
+        self.log.tag_config("pm_in", foreground=PINK, font=self.bold_font)
+        self.log.tag_config("err", foreground=RED)
+
+        footer = tk.Frame(self, bg=BG_DARK)
+        footer.pack(fill="x", padx=6, pady=6)
+        self.input = tk.Text(footer, height=2, bg=BG_PANEL, fg=FG_MAIN,
+                             insertbackground=FG_MAIN, relief="flat",
+                             font=self.base_font, wrap="word")
+        self.input.pack(side="left", fill="x", expand=True)
+        self.input.focus_set()
+        btns = tk.Frame(footer, bg=BG_DARK)
+        btns.pack(side="left", padx=6)
+        tk.Button(btns, text="Send", command=self.send, bg=GREEN,
+                  fg="#11111b", relief="flat", width=8,
+                  font=self.bold_font).pack(pady=(0, 3))
+        tk.Button(btns, text="Leave", command=self.quit_chat, bg=RED,
+                  fg="#11111b", relief="flat", width=8,
+                  font=self.bold_font).pack()
+        self.input.bind("<Return>", lambda e: (self.send(), "break"))
+        self.input.bind("<Shift-Return>", lambda e: "continue")
+
+        self._append_sys(f"Connected to {self.client.host}:{self.client.port}. "
+                         f"Commands: /pm <user> <text>, /list, /quit")
+
+    # ---------------- server events ----------------
+
+    def _handle_server_event(self, msg):
+        if id(self.client) != getattr(self, "chat_id", None):
+            return
+        mtype = msg.get("type")
+        if mtype == "welcome":
+            self._set_online(msg.get("online", []))
+            self._append_sys(f"Welcome, {msg.get('you')}!")
+        elif mtype == "joined":
+            self._set_online(msg.get("online", []))
+            self._append_sys(f"{msg.get('who')} joined")
+        elif mtype == "left":
+            self._set_online(msg.get("online", []))
+            self._append_sys(f"{msg.get('who')} left")
+        elif mtype == "msg":
+            self._append_chat(msg, public=True)
+        elif mtype == "pm":
+            self._append_chat(msg, public=False)
+        elif mtype == "synclist":
+            self._set_online(msg.get("online", []))
+        elif mtype == "error":
+            reason = str(msg.get("reason", "unknown error"))
+            self._log_line(f"[error] {reason}\n", "err")
+            if reason in ("username already taken",
+                          "invalid username (2-24 letters/digits/_-.)",
+                          "expected a join message"):
+                messagebox.showerror("Login rejected", reason)
+                self._teardown_client()
+                self._build_login()
+                self.status_lbl.config(fg=RED, text=reason)
+
+    def _on_disconnected(self):
+        if self.client is None:
+            return
+        was_connected = getattr(self, "chat_id", None) == id(self.client)
+        self._teardown_client()
+        if was_connected:
+            self._append_sys("Disconnected from the server.")
+            self.after(800, self._build_login)
+
+    def _teardown_client(self):
+        if self.client:
+            self.client.close()
+            self.client = None
+
+    # ---------------- sending / rendering ----------------
+
+    def send(self):
+        if not self.client:
+            return
+        text = self.input.get("1.0", "end").strip()
+        if text:
+            self.input.delete("1.0", "end")
+            self.client.send_text(text)
+
+    def _pm_selected(self):
+        sel = self.online_list.curselection()
+        if not sel:
+            messagebox.showinfo("Private message", "Select a user first")
+            return
+        who = self.online_list.get(sel[0])
+        self.input.insert("1.0", f"/pm {who} ")
+        self.input.focus_set()
+
+    def _set_online(self, names):
+        if self.client:
+            self.client.online_cache = list(names)
+        if hasattr(self, "online_list"):
+            self.online_list.delete(0, "end")
+            for n in names:
+                self.online_list.insert("end", n)
+            if hasattr(self, "count_lbl"):
+                self.count_lbl.config(text=f"{len(names)} online")
+
+    def _fmt_time(self, ts):
+        try:
+            return time.strftime("%H:%M:%S", time.localtime(float(ts)))
+        except (TypeError, ValueError):
+            return "--:--:--"
+
+    def _append_chat(self, msg, public):
+        sender = msg.get("from", "?")
+        text = str(msg.get("text", ""))
+        stamp = self._fmt_time(msg.get("ts"))
+        me = self.client.username if self.client else ""
+        if public:
+            tag = "me" if sender == me else "other"
+            self._log_line(f"[{stamp}] {sender}: ", tag)
+            self._log_line(f"{text}\n", None)
+        else:
+            if sender == me:
+                self._log_line(f"[{stamp}] PM -> {msg.get('to')}: ", "pm_out")
+            else:
+                self._log_line(f"[{stamp}] PM <- {sender}: ", "pm_in")
+            self._log_line(f"{text}\n", None)
+        self.log.see("end")
+
+    def _append_sys(self, line):
+        self._log_line(f"* {line}\n", "sys")
+        self.log.see("end")
+
+    def _log_line(self, text, tag):
+        if not hasattr(self, "log"):
+            return
+        self.log.config(state="normal")
+        self.log.insert("end", text, tag) if tag else \
+            self.log.insert("end", text)
+        self.log.config(state="disabled")
+
+    def quit_chat(self):
+        if self.client:
+            self.client.leave()
+        self._teardown_client()
+        self.destroy()
 
 
 def main():
-    host = sys.argv[1] if len(sys.argv) > 1 else HOST
-    port = int(sys.argv[2]) if len(sys.argv) > 2 else PORT
-    root = tk.Tk()
-    ChatApplication(root, host, port)
-    root.mainloop()
+    app = App()
+    app.mainloop()
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
